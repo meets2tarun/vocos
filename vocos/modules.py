@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -15,6 +15,8 @@ class ConvNeXtBlock(nn.Module):
             Defaults to None.
         adanorm_num_embeddings (int, optional): Number of embeddings for AdaLayerNorm.
             None means non-conditional LayerNorm. Defaults to None.
+        causal (bool, optional): If True, the depthwise conv only looks at past timesteps (left-only padding),
+            enabling streaming inference. Defaults to False.
     """
 
     def __init__(
@@ -23,9 +25,14 @@ class ConvNeXtBlock(nn.Module):
         intermediate_dim: int,
         layer_scale_init_value: float,
         adanorm_num_embeddings: Optional[int] = None,
+        causal: bool = False,
     ):
         super().__init__()
-        self.dwconv = nn.Conv1d(dim, dim, kernel_size=7, padding=3, groups=dim)  # depthwise conv
+        self.causal = causal
+        kernel_size = 7
+        self.kernel_size = kernel_size
+        padding = 0 if causal else kernel_size // 2
+        self.dwconv = nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=padding, groups=dim)  # depthwise conv
         self.adanorm = adanorm_num_embeddings is not None
         if adanorm_num_embeddings:
             self.norm = AdaLayerNorm(adanorm_num_embeddings, dim, eps=1e-6)
@@ -40,9 +47,22 @@ class ConvNeXtBlock(nn.Module):
             else None
         )
 
-    def forward(self, x: torch.Tensor, cond_embedding_id: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_embedding_id: Optional[torch.Tensor] = None,
+        conv_state: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         residual = x
-        x = self.dwconv(x)
+        if self.causal:
+            history = conv_state
+            if history is None:
+                history = x.new_zeros(x.shape[0], x.shape[1], self.kernel_size - 1)
+            x_in = torch.cat([history, x], dim=-1)
+            new_conv_state = x_in[..., -(self.kernel_size - 1) :]
+            x = self.dwconv(x_in)
+        else:
+            x = self.dwconv(x)
         x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
         if self.adanorm:
             assert cond_embedding_id is not None
@@ -57,6 +77,8 @@ class ConvNeXtBlock(nn.Module):
         x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
 
         x = residual + x
+        if self.causal:
+            return x, new_conv_state
         return x
 
 

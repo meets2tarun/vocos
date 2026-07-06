@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import nn
@@ -67,6 +67,38 @@ class ISTFTHead(FourierHead):
         S = mag * (x + 1j * y)
         audio = self.istft(S)
         return audio
+
+    def _to_complex_spec(self, x: torch.Tensor) -> torch.Tensor:
+        mag, p = x.chunk(2, dim=-1)
+        mag = torch.exp(mag)
+        mag = torch.clip(mag, max=1e2)
+        x = torch.cos(p)
+        y = torch.sin(p)
+        return mag * (x + 1j * y)
+
+    def init_streaming_state(
+        self, batch_size: int, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None
+    ) -> Dict[str, torch.Tensor]:
+        return self.istft.init_streaming_state(batch_size, device=device, dtype=dtype)
+
+    def forward_chunk(
+        self, x: torch.Tensor, state: Dict[str, torch.Tensor]
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """
+        Streaming counterpart of `forward` for a single hidden-state frame.
+
+        Args:
+            x (Tensor): Hidden state of shape (B, H) for a single timestep.
+            state (dict): Streaming state as returned by `init_streaming_state` or a previous call.
+
+        Returns:
+            Tuple[Tensor, dict]: Newly available audio samples and the updated state.
+        """
+        S = self._to_complex_spec(self.out(x))
+        return self.istft.forward_chunk(S, state)
+
+    def flush(self, state: Dict[str, torch.Tensor]) -> torch.Tensor:
+        return self.istft.flush(state)
 
 
 class IMDCTSymExpHead(FourierHead):

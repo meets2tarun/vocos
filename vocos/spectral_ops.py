@@ -1,3 +1,5 @@
+from typing import Dict, Optional, Tuple
+
 import numpy as np
 import scipy
 import torch
@@ -73,6 +75,99 @@ class ISTFT(nn.Module):
         y = y / window_envelope
 
         return y
+
+    def init_streaming_state(
+        self, batch_size: int, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Creates the initial state for `forward_chunk`/`flush`. Only supported for `padding="same"`.
+        """
+        assert self.padding == "same", "Streaming ISTFT only supports padding='same'."
+        device = device if device is not None else self.window.device
+        dtype = dtype if dtype is not None else self.window.dtype
+        pad = (self.win_length - self.hop_length) // 2
+        return {
+            "buf": torch.zeros(batch_size, self.win_length, device=device, dtype=dtype),
+            "env_buf": torch.zeros(batch_size, self.win_length, device=device, dtype=dtype),
+            "discard_remaining": pad,
+        }
+
+    def _shift(self, buf: torch.Tensor) -> torch.Tensor:
+        hop = self.hop_length
+        return torch.cat([buf[:, hop:], torch.zeros_like(buf[:, :hop])], dim=1)
+
+    def forward_chunk(
+        self, spec: torch.Tensor, state: Dict[str, torch.Tensor]
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """
+        Streaming counterpart of `forward` (`padding="same"` only). Consumes exactly one STFT frame
+        and produces the audio samples that have just become fully determined. Because the overlap-add
+        window never extends into the future (a sample's contributions only ever come from the current
+        and past frames), this never needs to look ahead — it only withholds a small, fixed number of
+        leading samples (`pad = (win_length - hop_length) // 2`) at the very start of the stream to match
+        the alignment convention of the offline `forward` method; see `flush` for draining the matching
+        trailing samples once the stream ends.
+
+        Args:
+            spec (Tensor): A single complex spectrogram frame of shape (B, N).
+            state (dict): Streaming state as returned by `init_streaming_state` or a previous call.
+
+        Returns:
+            Tuple[Tensor, dict]: Newly available audio samples (shape (B, K), 0 <= K <= hop_length),
+                and the updated state to pass to the next call.
+        """
+        assert spec.dim() == 2, "Expected a single spectrogram frame of shape (B, N)"
+
+        ifft = torch.fft.irfft(spec, self.n_fft, dim=1, norm="backward")
+        ifft = ifft * self.window[None, :]
+        window_sq = self.window.square()[None, :].expand(ifft.shape[0], -1)
+
+        buf = state["buf"] + ifft
+        env_buf = state["env_buf"] + window_sq
+
+        new_state = {
+            "buf": self._shift(buf),
+            "env_buf": self._shift(env_buf),
+            "discard_remaining": state["discard_remaining"],
+        }
+
+        # Only the portion actually returned needs a well-defined envelope (matching the offline
+        # `forward`, which trims `pad` samples *before* asserting on `window_envelope`): the window
+        # tapers to exactly 0 at the very start of the whole stream, and that region falls inside
+        # the withheld `pad` samples anyway.
+        hop = self.hop_length
+        discard = state["discard_remaining"]
+        take = min(discard, hop) if discard > 0 else 0
+        new_state["discard_remaining"] = discard - take
+
+        y_hop = buf[:, take:hop]
+        env_hop = env_buf[:, take:hop]
+        assert (env_hop > 1e-11).all()
+        y_hop = y_hop / env_hop
+
+        return y_hop, new_state
+
+    def flush(self, state: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """
+        Drains the remaining buffered tail at the end of a stream, applying the same trailing
+        `pad` trim that the offline `forward` method applies, so that concatenating every
+        `forward_chunk` output with this final `flush` output reproduces `forward` exactly.
+        """
+        pad = (self.win_length - self.hop_length) // 2
+        hop = self.hop_length
+        buf, env_buf = state["buf"], state["env_buf"]
+        chunks = []
+        total = 0
+        while total < pad:
+            y_hop = buf[:, :hop]
+            env_hop = torch.clamp(env_buf[:, :hop], min=1e-11)
+            y_hop = y_hop / env_hop
+            take = min(hop, pad - total)
+            chunks.append(y_hop[:, :take])
+            total += take
+            buf = self._shift(buf)
+            env_buf = self._shift(env_buf)
+        return torch.cat(chunks, dim=1)
 
 
 class MDCT(nn.Module):

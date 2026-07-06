@@ -1,4 +1,5 @@
 import math
+from typing import Optional
 
 import numpy as np
 import pytorch_lightning as pl
@@ -32,6 +33,7 @@ class VocosExp(pl.LightningModule):
         evaluate_utmos: bool = False,
         evaluate_pesq: bool = False,
         evaluate_periodicty: bool = False,
+        pretrained_generator: Optional[str] = None,
     ):
         """
         Args:
@@ -48,6 +50,10 @@ class VocosExp(pl.LightningModule):
             evaluate_utmos (bool, optional): If True, UTMOS scores are computed for each validation run.
             evaluate_pesq (bool, optional): If True, PESQ scores are computed for each validation run.
             evaluate_periodicty (bool, optional): If True, periodicity scores are computed for each validation run.
+            pretrained_generator (str, optional): HuggingFace Hub repo id (e.g. "charactr/vocos-mel-24khz") to
+                warm-start feature_extractor/backbone/head weights from before training. Useful when fine-tuning
+                an architecture variant (e.g. causal backbone) that keeps the same tensor shapes as the public
+                checkpoint. Discriminators are not warm-started. Defaults to None (train from scratch).
         """
         super().__init__()
         self.save_hyperparameters(ignore=["feature_extractor", "backbone", "head"])
@@ -55,6 +61,9 @@ class VocosExp(pl.LightningModule):
         self.feature_extractor = feature_extractor
         self.backbone = backbone
         self.head = head
+
+        if pretrained_generator is not None:
+            self._load_pretrained_generator(pretrained_generator)
 
         self.multiperioddisc = MultiPeriodDiscriminator()
         self.multiresddisc = MultiResolutionDiscriminator()
@@ -66,6 +75,14 @@ class VocosExp(pl.LightningModule):
 
         self.train_discriminator = False
         self.base_mel_coeff = self.mel_loss_coeff = mel_loss_coeff
+
+    def _load_pretrained_generator(self, repo_id: str) -> None:
+        from vocos.pretrained import Vocos
+
+        pretrained = Vocos.from_pretrained(repo_id)
+        self.feature_extractor.load_state_dict(pretrained.feature_extractor.state_dict())
+        self.backbone.load_state_dict(pretrained.backbone.state_dict())
+        self.head.load_state_dict(pretrained.head.state_dict())
 
     def configure_optimizers(self):
         disc_params = [

@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -35,6 +35,9 @@ class VocosBackbone(Backbone):
         layer_scale_init_value (float, optional): Initial value for layer scaling. Defaults to `1 / num_layers`.
         adanorm_num_embeddings (int, optional): Number of embeddings for AdaLayerNorm.
                                                 None means non-conditional model. Defaults to None.
+        causal (bool, optional): If True, `embed` and every `ConvNeXtBlock` use left-only (causal) padding,
+            so the backbone never looks at future timesteps. Enables streaming inference via `conv_state`.
+            Defaults to False.
     """
 
     def __init__(
@@ -45,10 +48,14 @@ class VocosBackbone(Backbone):
         num_layers: int,
         layer_scale_init_value: Optional[float] = None,
         adanorm_num_embeddings: Optional[int] = None,
+        causal: bool = False,
     ):
         super().__init__()
         self.input_channels = input_channels
-        self.embed = nn.Conv1d(input_channels, dim, kernel_size=7, padding=3)
+        self.causal = causal
+        self.embed_kernel_size = 7
+        embed_padding = 0 if causal else self.embed_kernel_size // 2
+        self.embed = nn.Conv1d(input_channels, dim, kernel_size=self.embed_kernel_size, padding=embed_padding)
         self.adanorm = adanorm_num_embeddings is not None
         if adanorm_num_embeddings:
             self.norm = AdaLayerNorm(adanorm_num_embeddings, dim, eps=1e-6)
@@ -62,6 +69,7 @@ class VocosBackbone(Backbone):
                     intermediate_dim=intermediate_dim,
                     layer_scale_init_value=layer_scale_init_value,
                     adanorm_num_embeddings=adanorm_num_embeddings,
+                    causal=causal,
                 )
                 for _ in range(num_layers)
             ]
@@ -74,15 +82,46 @@ class VocosBackbone(Backbone):
             nn.init.trunc_normal_(m.weight, std=0.02)
             nn.init.constant_(m.bias, 0)
 
-    def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        conv_state: Optional[List[torch.Tensor]] = None,
+        return_state: bool = False,
+        **kwargs,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]]]:
+        """
+        `conv_state`/`return_state` are only meaningful when `self.causal` is True. Passing neither
+        (the default, used by training and by offline/batch inference call sites) reproduces the
+        exact causal-with-zero-history computation and returns a plain tensor, so no other call
+        site needs to change. Streaming callers pass `conv_state=<previous state>,
+        return_state=True` to get `(output, new_conv_state)` back to feed into the next chunk.
+        """
         bandwidth_id = kwargs.get('bandwidth_id', None)
-        x = self.embed(x)
+        if self.causal:
+            if conv_state is None:
+                conv_state = [None] * (len(self.convnext) + 1)
+            embed_history = conv_state[0]
+            if embed_history is None:
+                embed_history = x.new_zeros(x.shape[0], x.shape[1], self.embed_kernel_size - 1)
+            x_in = torch.cat([embed_history, x], dim=-1)
+            new_conv_state = [x_in[..., -(self.embed_kernel_size - 1) :]]
+            x = self.embed(x_in)
+        else:
+            x = self.embed(x)
         if self.adanorm:
             assert bandwidth_id is not None
             x = self.norm(x.transpose(1, 2), cond_embedding_id=bandwidth_id)
         else:
             x = self.norm(x.transpose(1, 2))
         x = x.transpose(1, 2)
+        if self.causal:
+            for i, conv_block in enumerate(self.convnext):
+                x, block_state = conv_block(x, cond_embedding_id=bandwidth_id, conv_state=conv_state[i + 1])
+                new_conv_state.append(block_state)
+            x = self.final_layer_norm(x.transpose(1, 2))
+            if return_state:
+                return x, new_conv_state
+            return x
         for conv_block in self.convnext:
             x = conv_block(x, cond_embedding_id=bandwidth_id)
         x = self.final_layer_norm(x.transpose(1, 2))
